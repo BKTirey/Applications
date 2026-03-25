@@ -1,0 +1,1349 @@
+"""
+Personal Property Inc/Dec Report  v3.0.0
+PyQt5 rewrite — handles 30k+ rows smoothly via QTableView + QAbstractTableModel
+"""
+
+import sys
+import csv
+import re
+import json
+import os
+from datetime import datetime
+from collections import Counter
+
+try:
+    import pyodbc
+except ImportError:
+    pyodbc = None
+
+try:
+    import openpyxl
+    from openpyxl.styles import PatternFill
+except ImportError:
+    openpyxl = None
+
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QTableView, QPushButton, QLabel, QLineEdit, QCheckBox, QFrame,
+    QFileDialog, QMessageBox, QColorDialog, QComboBox, QDialog,
+    QDialogButtonBox, QAbstractItemView, QHeaderView, QSizePolicy,
+    QToolBar, QAction, QStatusBar, QSplitter
+)
+from PyQt5.QtCore import (
+    Qt, QAbstractTableModel, QModelIndex, QSortFilterProxyModel,
+    QTimer, pyqtSignal, QVariant, QThread, pyqtSlot
+)
+from PyQt5.QtGui import (
+    QColor, QFont, QBrush, QPalette, QIcon
+)
+
+APP_VERSION  = "3.0.0"
+
+# ── persistent config ────────────────────────────────────────────────────────
+def _config_path():
+    """
+    Store config in %APPDATA%\Inc_Dec_Report\ so it works regardless of
+    where the .exe lives — network share, Desktop, Downloads, etc.
+    Falls back to next to the script when running in development.
+    """
+    if getattr(sys, "frozen", False):
+        # running as a PyInstaller .exe — use AppData/Roaming
+        appdata = os.environ.get("APPDATA", os.path.expanduser("~"))
+        folder  = os.path.join(appdata, "Inc_Dec_Report")
+    else:
+        # running as a plain .py script during development
+        folder = os.path.dirname(os.path.abspath(__file__))
+
+    os.makedirs(folder, exist_ok=True)   # create folder if it doesn't exist
+    return os.path.join(folder, "pp_report_config.json")
+
+DEFAULTS = {
+    "src_server":   "Patriot",
+    "src_database": "Assess50",
+    "tgt_server":   "Patriot",
+    "tgt_database": "okc",
+    "filter_zeros": True,
+    "row_height":   22,
+    "font_size":    9,
+    "color_low":    "#d4f7d4",   # ≤25% diff
+    "color_mid":    "#fff3b0",   # 26–50% diff
+    "color_high":   "#f7c6c6",   # >50% diff
+}
+
+def load_config():
+    try:
+        with open(_config_path(), "r") as f:
+            data = json.load(f)
+        # fill any missing keys with defaults
+        return {**DEFAULTS, **data}
+    except Exception:
+        return dict(DEFAULTS)
+
+def save_config(cfg: dict):
+    try:
+        with open(_config_path(), "w") as f:
+            json.dump(cfg, f, indent=2)
+    except Exception as e:
+        print(f"Could not save config: {e}")
+
+SQL_QUERY = """
+SELECT DISTINCT
+  Prop.PropertyID                          AS 'Property ID',
+  xrPropertyStatus1.ShortDescription      AS 'Property Status',
+  Prop.ParcelID                            AS 'PP ID',
+  CAST(AssetValuationTotals2025.OriginalCost AS MONEY)  AS '(2025) Original Cost',
+  CASE WHEN TRY_CAST(xrPropertyStatus3.PropertyStatus AS INT)=0 THEN ''
+       ELSE CAST(xrPropertyStatus3.PropertyStatus AS VARCHAR(20))+' - '
+            +REPLACE(xrPropertyStatus3.ShortDescription,' ','-') END AS '(2025) Property Status 2',
+  CAST(AssetValuationTotals.OriginalCost AS MONEY)      AS '(2026) Original Cost',
+  CASE WHEN TRY_CAST(xrPropertyStatus2.PropertyStatus AS INT)=0 THEN ''
+       ELSE CAST(xrPropertyStatus2.PropertyStatus AS VARCHAR(20))+' - '
+            +REPLACE(xrPropertyStatus2.ShortDescription,' ','-') END AS '(2026) Property Status 2',
+  AssetValuationTotals.OriginalCost - AssetValuationTotals2025.OriginalCost AS [Original Cost Diff 2026 vs 2025],
+  [FormattedOwner].OwnerFormattedFull      AS 'Formatted Owner'
+FROM GetPropertiesTable(1,2026,1) Prop
+OUTER APPLY GetPropertyStatusTableByPropertyID(Prop.PropertyID,2026,1)         PropertyStatus
+OUTER APPLY GetPropertyOwnersTableByPropertyID(Prop.PropertyID,2026,1)         PropertyOwners
+OUTER APPLY GetAssetValuationTotalsTableByPropertyID(Prop.PropertyID,2026,1)   AssetValuationTotals
+OUTER APPLY GetAssetValuationTotalsTableByPropertyID(Prop.PropertyID,2025,1)   AssetValuationTotals2025
+OUTER APPLY GetPropertyBusinessDetailsTableByPropertyID(Prop.PropertyID,2026,1) PropertyBusinessDetails
+OUTER APPLY GetPropertyStatusTableByPropertyID(Prop.PropertyID,2025,1)         PropertyStatus2025
+OUTER APPLY GetFormattedOwnerTableByOwnerID(PropertyOwners.OwnerID,1,2026,1)   FormattedOwner
+LEFT JOIN (SELECT * FROM (SELECT *,ROW_NUMBER() OVER (PARTITION BY PropertyID ORDER BY EffectiveDate DESC) AS rn FROM GetValuationHistoryTable(2026,1)) t WHERE rn=1) ValuationHistory      ON ValuationHistory.PropertyID=Prop.PropertyID
+LEFT JOIN GetxrLandUseTable(1,2026,1)           xrLandUse0        ON xrLandUse0.XrLandUseID          = Prop.xrPrimaryLandUseID
+LEFT JOIN GetxrPropertyStatusTable(1,2026,1)    xrPropertyStatus1 ON xrPropertyStatus1.XrPropertyStatusID = PropertyStatus.xrPropertyStatusID
+LEFT JOIN GetxrPropertyStatusTable(1,2026,1)    xrPropertyStatus2 ON xrPropertyStatus2.XrPropertyStatusID = PropertyStatus.xrPropertyStatus2ID
+LEFT JOIN GetxrPropertyStatusTable(1,2025,1)    xrPropertyStatus3 ON xrPropertyStatus3.XrPropertyStatusID = PropertyStatus2025.xrPropertyStatus2ID
+LEFT JOIN (SELECT * FROM (SELECT *,ROW_NUMBER() OVER (PARTITION BY PropertyID ORDER BY EffectiveDate DESC) AS rn FROM GetValuationHistoryTable(2025,1)) t WHERE rn=1) ValuationHistory2025 ON ValuationHistory2025.PropertyID=Prop.PropertyID
+WHERE Prop.IsPersonalPropertyFlag=1 AND Prop.InactiveFlag=0
+  AND ([AssetValuationTotals].[AssetValuationTotalID]=ISNULL([AssetValuationTotals2025].[AssetValuationTotalID],[AssetValuationTotals].[AssetValuationTotalID]))
+  AND ([xrLandUse0].[LandUse] IN ('180   ') AND [xrPropertyStatus1].[PropertyStatus] IN ('A'))
+ORDER BY Prop.PropertyID
+"""
+
+COLUMNS = [
+    "Property ID", "Property Status", "PP ID",
+    "(2025) Original Cost", "(2025) Property Status 2",
+    "(2026) Original Cost", "(2026) Property Status 2",
+    "Original Cost Diff 2026 vs 2025", "Formatted Owner"
+]
+
+FLAG_COL = len(COLUMNS)   # index of the checkbox column
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+def format_currency(val):
+    try:    return f"${float(val):,.2f}"
+    except: return ""
+
+def parse_currency(val):
+    try:    return int(round(float(str(val).replace("$","").replace(",",""))))
+    except: return 0
+
+def diff_color(cost_2025, diff, color_low="#d4f7d4", color_mid="#fff3b0", color_high="#f7c6c6"):
+    """Return QColor for row background based on % difference, or None."""
+    try:
+        c = float(str(cost_2025).replace("$","").replace(",",""))
+        d = float(str(diff).replace("$","").replace(",",""))
+        if c == 0: return None
+        pct = abs(d) / c * 100
+        if pct <= 25: return QColor(color_low)
+        if pct <= 50: return QColor(color_mid)
+        return QColor(color_high)
+    except:
+        return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SQL WORKER  (runs query in background thread so UI stays responsive)
+# ─────────────────────────────────────────────────────────────────────────────
+class SqlWorker(QThread):
+    finished  = pyqtSignal(list)   # emits list of row-dicts
+    error     = pyqtSignal(str)
+
+    def __init__(self, query, server, database):
+        super().__init__()
+        self.query    = query
+        self.server   = server
+        self.database = database
+
+    def run(self):
+        try:
+            conn   = pyodbc.connect(
+                f"DRIVER={{SQL Server}};SERVER={self.server};"
+                f"DATABASE={self.database};Trusted_Connection=yes;")
+            cursor = conn.cursor()
+            cursor.execute(self.query)
+            headers = [c[0] for c in cursor.description]
+            rows    = [dict(zip(headers, r)) for r in cursor.fetchall()]
+            conn.close()
+            self.finished.emit(rows)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  TABLE MODEL
+# ─────────────────────────────────────────────────────────────────────────────
+class PPModel(QAbstractTableModel):
+    """
+    QAbstractTableModel backed by a list of dicts.
+    Column layout: DATA_COLUMNS + Flag checkbox column.
+    Supports:
+      • per-row user colour overrides
+      • per-column user colour overrides
+      • diff colour coding
+      • search hit highlighting + orange border via custom delegate
+    """
+
+    HEADER = COLUMNS + ["Flag"]
+
+    # colours
+    ALT_BG      = QColor("#f7f8fc")
+    SEL_BG      = QColor("#cce5ff")
+    HIT_BG      = QColor("#ffe082")
+    DIFF_GREEN  = QColor("#d4f7d4")
+    DIFF_YELLOW = QColor("#fff3b0")
+    DIFF_RED    = QColor("#f7c6c6")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._rows      = []      # list of dicts
+        self._flags     = []      # bool per row
+        self._diff_colors = []    # QColor|None per row  (auto diff tint)
+        self._neg_diff    = []    # bool per row — True if diff < 0
+        self._row_colors  = {}    # {row_idx: QColor}    (user override)
+        self._col_colors  = {}    # {col_name: QColor}   (user override)
+        self._search_hits = set() # row indices matching current search
+        # diff band colours (updated from config before each load)
+        self._color_low  = "#d4f7d4"
+        self._color_mid  = "#fff3b0"
+        self._color_high = "#f7c6c6"
+
+    # ── QAbstractTableModel interface ─────────────────────────────────────────
+    def rowCount(self, parent=QModelIndex()):
+        return len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.HEADER)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return self.HEADER[section]
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid(): return None
+        r, c = index.row(), index.column()
+
+        # ── display ──
+        if role == Qt.DisplayRole:
+            if c == FLAG_COL:
+                return "☑" if self._flags[r] else "☐"
+            col_name = COLUMNS[c]
+            return str(self._rows[r].get(col_name, "") or "")
+
+        # ── text alignment ──
+        if role == Qt.TextAlignmentRole:
+            if c == FLAG_COL:
+                return Qt.AlignCenter
+            col_name = COLUMNS[c]
+            if "Cost" in col_name:
+                return Qt.AlignRight | Qt.AlignVCenter
+            return Qt.AlignLeft | Qt.AlignVCenter
+
+        # ── background ──
+        if role == Qt.BackgroundRole:
+            # search hit wins
+            if r in self._search_hits:
+                return QBrush(self.HIT_BG)
+            # user row colour wins over everything else
+            if r in self._row_colors:
+                return QBrush(self._row_colors[r])
+            # user column colour
+            if c < FLAG_COL:
+                col_name = COLUMNS[c]
+                if col_name in self._col_colors:
+                    return QBrush(self._col_colors[col_name])
+            # diff tint
+            if self._diff_colors[r]:
+                return QBrush(self._diff_colors[r])
+            # alternating
+            if r % 2 == 1:
+                return QBrush(self.ALT_BG)
+            return QBrush(QColor("white"))
+
+        # ── foreground — red for negative diff, black for everything else ──
+        if role == Qt.ForegroundRole:
+            if (c < FLAG_COL
+                    and COLUMNS[c] == "Original Cost Diff 2026 vs 2025"
+                    and self._neg_diff[r]):
+                return QBrush(QColor("#cc0000"))
+            return QBrush(QColor("#111111"))
+
+        # ── font (bold for search hits) ──
+        if role == Qt.FontRole:
+            if r in self._search_hits:
+                f = QFont("Segoe UI", 9)
+                f.setBold(True)
+                return f
+            return QFont("Segoe UI", 9)
+
+        # ── checkbox column centre alignment ──
+        if role == Qt.TextAlignmentRole and c == FLAG_COL:
+            return Qt.AlignCenter
+
+        return None
+
+    def flags(self, index):
+        base = Qt.ItemIsEnabled | Qt.ItemIsSelectable
+        if index.column() == FLAG_COL:
+            return base   # handled via click, not Qt checkbox
+        return base | Qt.ItemIsEditable
+
+    def setData(self, index, value, role=Qt.EditRole):
+        if not index.isValid(): return False
+        r, c = index.row(), index.column()
+        if role == Qt.EditRole and c < FLAG_COL:
+            col_name = COLUMNS[c]
+            self._rows[r][col_name] = value
+            self.dataChanged.emit(index, index, [Qt.DisplayRole])
+            return True
+        return False
+
+    # ── public helpers ────────────────────────────────────────────────────────
+    def load(self, rows, filter_zeros=True):
+        self.beginResetModel()
+        self._rows       = []
+        self._flags      = []
+        self._diff_colors= []
+        self._neg_diff   = []
+        self._row_colors = {}
+        self._search_hits= set()
+
+        c25_key  = "(2025) Original Cost"
+        c26_key  = "(2026) Original Cost"
+        diff_key = "Original Cost Diff 2026 vs 2025"
+
+        for r in rows:
+            diff_raw = r.get(diff_key)
+            try:    diff_val = float(diff_raw or 0)
+            except: diff_val = 0.0
+
+            if filter_zeros and diff_val == 0:
+                continue
+
+            # format currency columns
+            c25_raw  = r.get(c25_key)
+            c26_raw  = r.get(c26_key)
+            r[c25_key]  = format_currency(c25_raw)
+            r[c26_key]  = format_currency(c26_raw)
+            r[diff_key] = format_currency(diff_raw)
+
+            self._rows.append(r)
+            self._flags.append(False)
+            self._diff_colors.append(diff_color(
+                c25_raw, diff_val,
+                self._color_low, self._color_mid, self._color_high))
+            self._neg_diff.append(diff_val < 0)
+
+        self.endResetModel()
+
+    def toggle_flag(self, row):
+        self._flags[row] = not self._flags[row]
+        idx = self.index(row, FLAG_COL)
+        self.dataChanged.emit(idx, idx, [Qt.DisplayRole])
+
+    def set_all_flags(self, state: bool):
+        self._flags = [state] * len(self._flags)
+        self.dataChanged.emit(
+            self.index(0, FLAG_COL),
+            self.index(len(self._flags)-1, FLAG_COL),
+            [Qt.DisplayRole]
+        )
+
+    def flagged_rows(self):
+        return [self._rows[i] for i, f in enumerate(self._flags) if f]
+
+    def all_rows(self):
+        return list(self._rows)
+
+    def set_row_color(self, row, color: QColor):
+        self._row_colors[row] = color
+        self.dataChanged.emit(
+            self.index(row, 0),
+            self.index(row, FLAG_COL),
+            [Qt.BackgroundRole]
+        )
+
+    def clear_row_color(self, row):
+        if row in self._row_colors:
+            del self._row_colors[row]
+            self.dataChanged.emit(
+                self.index(row, 0),
+                self.index(row, FLAG_COL),
+                [Qt.BackgroundRole]
+            )
+
+    def set_col_color(self, col_name, color: QColor):
+        self._col_colors[col_name] = color
+        self.dataChanged.emit(
+            self.index(0, 0),
+            self.index(len(self._rows)-1, FLAG_COL),
+            [Qt.BackgroundRole]
+        )
+
+    def set_search_hits(self, hits: set):
+        old = self._search_hits
+        self._search_hits = hits
+        # only refresh affected rows
+        affected = old | hits
+        for r in affected:
+            if r < len(self._rows):
+                self.dataChanged.emit(
+                    self.index(r, 0),
+                    self.index(r, FLAG_COL),
+                    [Qt.BackgroundRole, Qt.FontRole]
+                )
+
+    def remove_by_parcel_ids(self, parcel_ids: set):
+        """Remove rows whose PP ID is in parcel_ids. Returns count removed."""
+        keep = [i for i, r in enumerate(self._rows)
+                if str(r.get("PP ID","")).strip() not in parcel_ids]
+        removed = len(self._rows) - len(keep)
+        if removed == 0:
+            return 0
+        self.beginResetModel()
+        self._rows        = [self._rows[i]        for i in keep]
+        self._flags       = [self._flags[i]       for i in keep]
+        self._diff_colors = [self._diff_colors[i]  for i in keep]
+        self._neg_diff    = [self._neg_diff[i]     for i in keep]
+        # remap row colour overrides
+        new_rc = {}
+        for new_i, old_i in enumerate(keep):
+            if old_i in self._row_colors:
+                new_rc[new_i] = self._row_colors[old_i]
+        self._row_colors  = new_rc
+        self._search_hits = set()
+        self.endResetModel()
+        return removed
+
+    def stats(self):
+        total   = len(self._rows)
+        flagged = sum(self._flags)
+        ids     = [str(r.get("Property ID","")) for r in self._rows]
+        dups    = sum(1 for v in Counter(ids).values() if v > 1)
+        return total, flagged, dups
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SORT PROXY  (custom sort: numeric-aware, duplicates-to-top mode)
+# ─────────────────────────────────────────────────────────────────────────────
+class PPSortProxy(QSortFilterProxyModel):
+    """
+    Extends QSortFilterProxyModel with:
+      • numeric-aware comparison (strips $, commas)
+      • duplicates-to-top mode (sorts by frequency desc first)
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._dupes_first = False   # when True, sort duplicates to top
+        self._dupe_col    = -1      # column index to check for duplicates
+        self.setSortCaseSensitivity(Qt.CaseInsensitive)
+
+    def set_dupes_first(self, col_index: int, enabled: bool):
+        self._dupes_first = enabled
+        self._dupe_col    = col_index if enabled else -1
+        self.invalidate()
+
+    def _get_val(self, index):
+        """Return (is_numeric, comparable_value) for a model index."""
+        raw = self.sourceModel().data(index, Qt.DisplayRole) or ""
+        clean = str(raw).replace("$","").replace(",","").strip()
+        try:
+            return True, float(clean)
+        except ValueError:
+            return False, str(raw).lower()
+
+    def lessThan(self, left, right):
+        # duplicates-to-top: rows with more duplicates sort first
+        if self._dupes_first and self._dupe_col >= 0:
+            src = self.sourceModel()
+            col  = self._dupe_col
+            lval = src.data(src.index(left.row(),  col), Qt.DisplayRole) or ""
+            rval = src.data(src.index(right.row(), col), Qt.DisplayRole) or ""
+            rows = src.rowCount()
+            lcount = sum(1 for i in range(rows)
+                         if src.data(src.index(i, col), Qt.DisplayRole) == lval)
+            rcount = sum(1 for i in range(rows)
+                         if src.data(src.index(i, col), Qt.DisplayRole) == rval)
+            if lcount != rcount:
+                return lcount < rcount   # more dupes = "greater" = sorts first
+
+        l_num, l_val = self._get_val(left)
+        r_num, r_val = self._get_val(right)
+        if l_num and r_num:
+            return l_val < r_val
+        return str(l_val) < str(r_val)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  MAIN WINDOW
+# ─────────────────────────────────────────────────────────────────────────────
+class MainWindow(QMainWindow):
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"Personal Property Inc/Dec Report  v{APP_VERSION}")
+        self.resize(1400, 800)
+        self.showMaximized()
+
+        self._cfg        = load_config()
+        self._model      = PPModel()
+        self._proxy      = PPSortProxy()   # sits between model and view
+        self._proxy.setSourceModel(self._model)
+        self._raw_rows   = []          # unfiltered rows from last SQL load
+        self._sql_worker = None
+        self._search_timer = QTimer()
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self._do_search)
+
+        self._build_ui()
+        self._apply_dark_toolbar()
+        self._apply_config()
+
+        # backup PPComplete on every startup — runs in background
+        QTimer.singleShot(500, self._backup_ppcomplete)
+
+        # auto-load on start
+        QTimer.singleShot(200, self.load_from_sql)
+
+    # ── UI construction ───────────────────────────────────────────────────────
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(4)
+
+        # ── toolbar ──────────────────────────────────────────────────────────
+        tb = QToolBar()
+        tb.setMovable(False)
+        tb.setStyleSheet("""
+            QToolBar { background:#252838; border:none; padding:4px; spacing:4px; }
+            QPushButton {
+                background:#3a3f55; color:#d8dce8;
+                border:1px solid #4a4f66; border-radius:4px;
+                padding:5px 12px; font-size:12px;
+            }
+            QPushButton:hover { background:#4f8ef7; color:white; border-color:#4f8ef7; }
+            QPushButton:disabled { opacity:0.4; }
+            QCheckBox { color:#d8dce8; font-size:12px; padding:0 6px; }
+            QCheckBox::indicator { width:14px; height:14px; }
+        """)
+        self.addToolBar(tb)
+
+        def tbtn(text, slot, danger=False, positive=False):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            if danger:
+                b.setStyleSheet(
+                    "QPushButton{background:#5a2a2a;color:#f7b2b2;"
+                    "border:1px solid #7a3a3a;border-radius:4px;padding:5px 12px;font-size:12px;}"
+                    "QPushButton:hover{background:#7a2a2a;color:white;}")
+            elif positive:
+                b.setStyleSheet(
+                    "QPushButton{background:#1a3a2a;color:#b2f7cc;"
+                    "border:1px solid #2a5a3a;border-radius:4px;padding:5px 12px;font-size:12px;}"
+                    "QPushButton:hover{background:#1a5a2a;color:white;}")
+            tb.addWidget(b)
+            return b
+
+        def sep():
+            f = QFrame(); f.setFrameShape(QFrame.VLine)
+            f.setStyleSheet("color:#4a4f66;"); tb.addWidget(f)
+
+        # ⚙ settings cog — leftmost
+        cog = QPushButton("⚙")
+        cog.setFixedSize(32, 32)
+        cog.setToolTip("Settings")
+        cog.clicked.connect(self.open_settings)
+        cog.setStyleSheet(
+            "QPushButton{background:#3a3f55;color:#d8dce8;border:1px solid #4a4f66;"
+            "border-radius:4px;font-size:15px;padding:0;}"
+            "QPushButton:hover{background:#4f8ef7;color:white;}")
+        tb.addWidget(cog)
+        sep()
+        tbtn("⬇  Load from SQL",      self.load_from_sql)
+        sep()
+        tbtn("📊  Export",             self.export)
+        sep()
+        tbtn("🧹  Remove Reviewed",    self.remove_reviewed)
+        tbtn("☑  Select / Clear All", self.toggle_select_all)
+        sep()
+        tbtn("🎨  Color Row",          self.color_row)
+        tbtn("🎨  Color Column",       self.color_column)
+        tbtn("✖  Clear Row Color",    self.clear_row_color)
+        sep()
+        tbtn("⇅  Sort",               self.open_sort_dialog)
+        sep()
+        tbtn("🗑  Delete from SQL",    self.delete_from_sql,   danger=True)
+        tbtn("💾  Commit to SQL",      self.commit_to_sql,     positive=True)
+        # hidden checkbox kept for logic — not shown in toolbar
+        self._filter_zeros_cb = QCheckBox()
+        self._filter_zeros_cb.setChecked(True)
+        self._filter_zeros_cb.setVisible(False)
+
+        # ── search bar ───────────────────────────────────────────────────────
+        search_bar = QWidget()
+        search_bar.setStyleSheet("background:#1e2130;")
+        sb_layout = QHBoxLayout(search_bar)
+        sb_layout.setContentsMargins(4, 2, 4, 2)
+
+        sb_layout.addWidget(QLabel("🔍  Search:"))
+        self._search_box = QLineEdit()
+        self._search_box.setPlaceholderText("Type to search all columns…")
+        self._search_box.setMaximumWidth(320)
+        self._search_box.setStyleSheet(
+            "QLineEdit{background:#2a2d3e;color:#d8dce8;border:1px solid #4a4f66;"
+            "border-radius:4px;padding:4px 8px;font-size:12px;}"
+            "QLineEdit:focus{border-color:#4f8ef7;}")
+        self._search_box.textChanged.connect(self._on_search_changed)
+        sb_layout.addWidget(self._search_box)
+
+        clr = QPushButton("✕")
+        clr.setFixedSize(24, 24)
+        clr.setStyleSheet(
+            "QPushButton{background:transparent;color:#7a7f94;border:none;font-size:12px;}"
+            "QPushButton:hover{color:#d8dce8;}")
+        clr.clicked.connect(lambda: self._search_box.clear())
+        sb_layout.addWidget(clr)
+
+        self._match_label = QLabel("")
+        self._match_label.setStyleSheet("color:#4f8ef7;font-size:11px;font-family:Consolas;")
+        sb_layout.addWidget(self._match_label)
+
+        sb_layout.addSpacing(20)
+
+        # diff colour legend (kept as instance vars so colors can update)
+        self._legend_swatches = []
+        for color, label in [("#d4f7d4","≤25% diff"),
+                              ("#fff3b0","26–50% diff"),
+                              ("#f7c6c6",">50% diff")]:
+            swatch = QLabel("  ")
+            swatch.setStyleSheet(f"background:{color};border:1px solid #aaa;")
+            swatch.setFixedWidth(18)
+            sb_layout.addWidget(swatch)
+            self._legend_swatches.append(swatch)
+            lbl = QLabel(label)
+            lbl.setStyleSheet("color:#7a7f94;font-size:11px;margin-right:8px;")
+            sb_layout.addWidget(lbl)
+
+        sb_layout.addStretch()
+        layout.addWidget(search_bar)
+
+        # ── table view ───────────────────────────────────────────────────────
+        self._table = QTableView()
+        self._table.setModel(self._proxy)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._table.setAlternatingRowColors(False)  # model handles this
+        self._table.setSortingEnabled(True)
+        self._table.setEditTriggers(QAbstractItemView.DoubleClicked)
+        self._table.horizontalHeader().setSectionsMovable(True)
+        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self._table.horizontalHeader().setStretchLastSection(False)
+        self._table.verticalHeader().setVisible(False)
+        self._table.verticalHeader().setDefaultSectionSize(self._cfg.get("row_height", 22))
+        self._table.setShowGrid(True)
+        self._table.setGridStyle(Qt.SolidLine)
+        self._table.setWordWrap(False)
+
+        # style
+        self._table.setStyleSheet("""
+            QTableView {
+                background: white;
+                gridline-color: #d0d3e0;
+                font-family: 'Segoe UI'; font-size: 12px;
+                selection-background-color: #1565c0;
+                selection-color: #ffffff;
+                border: 1px solid #d0d3e0;
+            }
+            QHeaderView::section {
+                background: #2a2d3e;
+                color: #c5cae9;
+                font-family: Consolas; font-size: 11px; font-weight: bold;
+                padding: 4px 8px;
+                border: none;
+                border-right: 1px solid #363a50;
+                border-bottom: 2px solid #4f8ef7;
+            }
+            QHeaderView::section:hover { background: #33364a; color: white; }
+            QScrollBar:vertical {
+                background:#f0f0f0; width:12px; border:none;
+            }
+            QScrollBar::handle:vertical {
+                background:#b0b8cc; border-radius:6px; min-height:20px;
+            }
+            QScrollBar::handle:vertical:hover { background:#4f8ef7; }
+            QScrollBar:horizontal {
+                background:#f0f0f0; height:12px; border:none;
+            }
+            QScrollBar::handle:horizontal {
+                background:#b0b8cc; border-radius:6px; min-width:20px;
+            }
+            QScrollBar::handle:horizontal:hover { background:#4f8ef7; }
+        """)
+
+        # flag column click
+        self._table.clicked.connect(self._on_cell_clicked)
+
+        # set flag column width
+        self._table.setColumnWidth(FLAG_COL, 46)
+        for i, col in enumerate(COLUMNS):
+            w = max(len(col) * 9 + 20, 100)
+            self._table.setColumnWidth(i, min(w, 220))
+
+        layout.addWidget(self._table)
+
+        # ── status bar ───────────────────────────────────────────────────────
+        sb = QStatusBar()
+        sb.setStyleSheet(
+            "QStatusBar{background:#252838;color:#7a7f94;font-family:Consolas;font-size:11px;}"
+            "QStatusBar::item{border:none;}")
+        self.setStatusBar(sb)
+        self._lbl_rows    = QLabel("Rows: 0")
+        self._lbl_flagged = QLabel("Flagged: 0")
+        self._lbl_dups    = QLabel("Duplicates: 0")
+        self._lbl_status  = QLabel("Ready")
+        self._lbl_status.setStyleSheet("color:#4f8ef7;")
+        for lbl in [self._lbl_rows, self._lbl_flagged, self._lbl_dups]:
+            lbl.setStyleSheet(
+                "color:#9aa;background:#1e2535;padding:1px 10px;"
+                "border-radius:3px;margin:2px 4px;")
+            sb.addWidget(lbl)
+        sb.addPermanentWidget(self._lbl_status)
+
+    def _apply_dark_toolbar(self):
+        self.setStyleSheet("""
+            QMainWindow { background:#1e2130; }
+            QLabel { color:#d8dce8; font-size:12px; }
+        """)
+
+    # ── load from SQL ─────────────────────────────────────────────────────────
+    def load_from_sql(self):
+        if self._sql_worker and self._sql_worker.isRunning():
+            return
+        self._set_status("Loading from SQL…")
+        self._sql_worker = SqlWorker(SQL_QUERY, self._cfg["src_server"], self._cfg["src_database"])
+        self._sql_worker.finished.connect(self._on_sql_loaded)
+        self._sql_worker.error.connect(self._on_sql_error)
+        self._sql_worker.start()
+
+    @pyqtSlot(list)
+    def _on_sql_loaded(self, rows):
+        self._raw_rows = rows
+        self._model.load(rows, filter_zeros=self._filter_zeros_cb.isChecked())
+        self._update_status()
+        self._set_status(f"Loaded {self._model.rowCount()} rows")
+
+    @pyqtSlot(str)
+    def _on_sql_error(self, msg):
+        QMessageBox.critical(self, "SQL Error", msg)
+        self._set_status("Load failed")
+
+    # ── flag toggle ───────────────────────────────────────────────────────────
+    def _on_cell_clicked(self, index):
+        if index.column() == FLAG_COL:
+            src = self._proxy.mapToSource(index)
+            self._model.toggle_flag(src.row())
+            self._update_status()
+
+    def toggle_select_all(self):
+        any_off = any(not f for f in self._model._flags)
+        self._model.set_all_flags(any_off)
+        self._update_status()
+
+    # ── search ────────────────────────────────────────────────────────────────
+    def _on_search_changed(self, text):
+        self._search_timer.start(300)   # 300ms debounce
+
+    def _do_search(self):
+        term = self._search_box.text().lower().strip()
+        hits = set()
+        if term:
+            for i, row in enumerate(self._model._rows):
+                for v in row.values():
+                    if term in str(v).lower():
+                        hits.add(i)
+                        break
+        self._model.set_search_hits(hits)
+        if term:
+            n = len(hits)
+            self._match_label.setText(
+                f"{n} match{'es' if n != 1 else ''}" if n else "no matches")
+            # scroll to first hit
+            if hits:
+                first     = min(hits)
+                proxy_idx = self._proxy.mapFromSource(self._model.index(first, 0))
+                self._table.scrollTo(proxy_idx)
+        else:
+            self._match_label.setText("")
+
+    # ── row / column colour ───────────────────────────────────────────────────
+    def color_row(self):
+        proxy_idx = self._table.currentIndex()
+        if not proxy_idx.isValid():
+            QMessageBox.information(self, "Color Row", "Select a row first.")
+            return
+        src_row = self._proxy.mapToSource(proxy_idx).row()
+        color = QColorDialog.getColor(Qt.white, self, "Choose row colour")
+        if color.isValid():
+            self._model.set_row_color(src_row, color)
+
+    def clear_row_color(self):
+        proxy_idx = self._table.currentIndex()
+        if proxy_idx.isValid():
+            src_row = self._proxy.mapToSource(proxy_idx).row()
+            self._model.clear_row_color(src_row)
+
+    def color_column(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Color Column")
+        dlg.setStyleSheet("background:#1e2130;color:#d8dce8;")
+        v = QVBoxLayout(dlg)
+        v.addWidget(QLabel("Select column:"))
+        cb = QComboBox()
+        cb.addItems(COLUMNS)
+        cb.setStyleSheet(
+            "QComboBox{background:#2a2d3e;color:#d8dce8;border:1px solid #4a4f66;"
+            "border-radius:4px;padding:4px;}"
+            "QComboBox QAbstractItemView{background:#2a2d3e;color:#d8dce8;}")
+        v.addWidget(cb)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        v.addWidget(btns)
+        if dlg.exec_() == QDialog.Accepted:
+            color = QColorDialog.getColor(Qt.white, self, "Choose column colour")
+            if color.isValid():
+                self._model.set_col_color(cb.currentText(), color)
+
+    # ── remove reviewed ───────────────────────────────────────────────────────
+    def remove_reviewed(self):
+        if not self._model._rows:
+            QMessageBox.information(self, "Remove Reviewed", "No rows loaded.")
+            return
+        self._set_status("Checking reviewed rows…")
+        QApplication.processEvents()
+
+        try:
+            current_ids = list({str(r.get("PP ID","")).strip()
+                                 for r in self._model._rows if r.get("PP ID")})
+            if not current_ids:
+                self._set_status("Ready"); return
+
+            conn   = pyodbc.connect(
+                f"DRIVER={{SQL Server}};SERVER={self._cfg['tgt_server']};"
+                f"DATABASE={self._cfg['tgt_database']};Trusted_Connection=yes;")
+            cursor = conn.cursor()
+
+            CHUNK    = 1000
+            existing = set()
+            for i in range(0, len(current_ids), CHUNK):
+                chunk        = current_ids[i:i+CHUNK]
+                placeholders = ",".join("?" * len(chunk))
+                cursor.execute(
+                    f"SELECT ParcelID FROM dbo.PPComplete "
+                    f"WHERE ParcelID IN ({placeholders})", chunk)
+                for row in cursor.fetchall():
+                    if row[0]: existing.add(str(row[0]).strip())
+            conn.close()
+
+            if not existing:
+                QMessageBox.information(self, "Remove Reviewed",
+                                        "No matching rows to remove.")
+                self._set_status("Ready"); return
+
+            removed = self._model.remove_by_parcel_ids(existing)
+            self._update_status()
+            self._set_status(f"Removed {removed} rows")
+            QMessageBox.information(self, "Done",
+                                    f"{removed} already-reviewed rows removed.")
+        except Exception as e:
+            QMessageBox.critical(self, "SQL Error", str(e))
+            self._set_status("Error")
+
+    # ── delete from SQL ───────────────────────────────────────────────────────
+    def delete_from_sql(self):
+        reply = QMessageBox.question(
+            self, "Confirm Delete",
+            "Delete ALL rows from dbo.PPComplete?\nThis cannot be undone.",
+            QMessageBox.Yes | QMessageBox.No)
+        if reply != QMessageBox.Yes: return
+        try:
+            conn = pyodbc.connect(
+                f"DRIVER={{SQL Server}};SERVER={self._cfg['tgt_server']};"
+                f"DATABASE={self._cfg['tgt_database']};Trusted_Connection=yes;")
+            conn.cursor().execute("DELETE FROM dbo.PPcomplete;")
+            conn.commit(); conn.close()
+            QMessageBox.information(self, "Done", "Table cleared.")
+        except Exception as e:
+            QMessageBox.critical(self, "SQL Error", str(e))
+
+    # ── commit to SQL ─────────────────────────────────────────────────────────
+    def commit_to_sql(self):
+        flagged = self._model.flagged_rows()
+        if not flagged:
+            QMessageBox.information(self, "Commit", "No rows flagged.")
+            return
+        try:
+            conn   = pyodbc.connect(
+                f"DRIVER={{SQL Server}};SERVER={self._cfg['tgt_server']};"
+                f"DATABASE={self._cfg['tgt_database']};Trusted_Connection=yes;")
+            cursor = conn.cursor()
+            sql    = ("INSERT INTO dbo.PPComplete (PropertyID,ParcelID,Change) "
+                      "VALUES (?,?,?)")
+            data   = [(r["Property ID"], r["PP ID"],
+                       parse_currency(r["Original Cost Diff 2026 vs 2025"]))
+                      for r in flagged]
+            cursor.executemany(sql, data)
+            conn.commit(); conn.close()
+            QMessageBox.information(self, "Done", f"{len(data)} rows committed.")
+        except Exception as e:
+            QMessageBox.critical(self, "SQL Error", str(e))
+
+    # ── export ────────────────────────────────────────────────────────────────
+    def export(self):
+        rows = self._model.all_rows()
+        if not rows:
+            QMessageBox.warning(self, "Export", "No data to export."); return
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save File", "",
+            "Excel (*.xlsx);;CSV (*.csv)")
+        if not path: return
+
+        # get current column order from header
+        hh   = self._table.horizontalHeader()
+        cols = [COLUMNS[hh.logicalIndex(i)]
+                for i in range(len(COLUMNS))]
+
+        if path.endswith(".csv"):
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(cols + ["Flag"])
+                for i, r in enumerate(rows):
+                    w.writerow([r.get(c,"") for c in cols] +
+                               ["☑" if self._model._flags[i] else "☐"])
+
+        else:
+            if openpyxl is None:
+                QMessageBox.warning(self, "Export",
+                    "openpyxl not installed. Export as CSV instead.")
+                return
+            tag_map = {
+                id(self._model.DIFF_GREEN):  "D4F7D4",
+                id(self._model.DIFF_YELLOW): "FFF3B0",
+                id(self._model.DIFF_RED):    "F7C6C6",
+            }
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(cols + ["Flag"])
+            for i, r in enumerate(rows):
+                ws.append([r.get(c,"") for c in cols] +
+                          ["☑" if self._model._flags[i] else "☐"])
+                xl_row = i + 2
+                # row-level colour (user override wins)
+                hex_c = None
+                if i in self._model._row_colors:
+                    hex_c = self._model._row_colors[i].name().lstrip("#")
+                elif self._model._diff_colors[i]:
+                    dc    = self._model._diff_colors[i]
+                    hex_c = dc.name().lstrip("#")
+                if hex_c:
+                    fill = PatternFill("solid", fgColor=hex_c.upper())
+                    for cell in ws[xl_row]:
+                        cell.fill = fill
+                # negative diff column — red font colour in Excel
+                try:
+                    from openpyxl.styles import Font as XLFont
+                    diff_col_pos = cols.index("Original Cost Diff 2026 vs 2025")
+                    if self._model._neg_diff[i]:
+                        cell = ws[xl_row][diff_col_pos]
+                        cell.font = XLFont(color="CC0000", bold=True)
+                except ValueError:
+                    pass
+            wb.save(path)
+
+        QMessageBox.information(self, "Export", "File saved successfully.")
+
+    # ── sort dialog ──────────────────────────────────────────────────────────
+    def open_sort_dialog(self):
+        dlg = SortDialog(COLUMNS, self)
+        if dlg.exec_() == QDialog.Accepted:
+            action = dlg.result_action()
+            if action == "clear":
+                self._proxy.set_dupes_first(-1, False)
+                self._proxy.sort(-1)                         # clear all sorts
+                self._table.horizontalHeader().setSortIndicatorShown(False)
+            elif action == "dupes":
+                col_idx = dlg.result_col_index()
+                self._proxy.set_dupes_first(col_idx, True)
+                self._proxy.sort(col_idx, Qt.AscendingOrder)
+                self._table.horizontalHeader().setSortIndicatorShown(True)
+                self._table.horizontalHeader().setSortIndicator(col_idx, Qt.AscendingOrder)
+            else:
+                col_idx = dlg.result_col_index()
+                order   = (Qt.AscendingOrder if action == "asc"
+                           else Qt.DescendingOrder)
+                self._proxy.set_dupes_first(-1, False)
+                self._proxy.sort(col_idx, order)
+                self._table.horizontalHeader().setSortIndicatorShown(True)
+                self._table.horizontalHeader().setSortIndicator(col_idx, order)
+
+    # ── config / settings ────────────────────────────────────────────────────
+    def _apply_config(self):
+        """Apply loaded config values to live UI widgets."""
+        self._filter_zeros_cb.setChecked(self._cfg.get("filter_zeros", True))
+        rh = self._cfg.get("row_height", 22)
+        self._table.verticalHeader().setDefaultSectionSize(rh)
+        fs = self._cfg.get("font_size", 9)
+        # update table font size live
+        current_style = self._table.styleSheet()
+        import re as _re
+        new_style = _re.sub(r"font-size:\s*\d+px", f"font-size: {fs}px", current_style)
+        self._table.setStyleSheet(new_style)
+        # push diff colors into model
+        self._model._color_low  = self._cfg.get("color_low",  "#d4f7d4")
+        self._model._color_mid  = self._cfg.get("color_mid",  "#fff3b0")
+        self._model._color_high = self._cfg.get("color_high", "#f7c6c6")
+        # refresh legend swatches
+        for swatch, key in zip(self._legend_swatches,
+                               ["color_low", "color_mid", "color_high"]):
+            c = self._cfg.get(key, "#ffffff")
+            swatch.setStyleSheet(f"background:{c};border:1px solid #aaa;")
+
+    def open_settings(self):
+        dlg = SettingsDialog(self._cfg, self)
+        if dlg.exec_() == QDialog.Accepted:
+            self._cfg = dlg.get_config()
+            save_config(self._cfg)
+            self._apply_config()
+            QMessageBox.information(self, "Settings Saved",
+                "Settings saved. Reload data for server changes to take effect.")
+
+    # ── startup backup ───────────────────────────────────────────────────────
+    def _backup_ppcomplete(self):
+        """
+        On every app launch, dump all ParcelIDs from dbo.PPComplete to a
+        dated .txt file in AppData\Inc_Dec_Report\backups\.
+        Gives users a recovery reference if they accidentally commit or delete.
+        """
+        try:
+            conn   = pyodbc.connect(
+                f"DRIVER={{SQL Server}};SERVER={self._cfg['tgt_server']};"
+                f"DATABASE={self._cfg['tgt_database']};Trusted_Connection=yes;")
+            cursor = conn.cursor()
+            cursor.execute("SELECT PropertyID, ParcelID, Change FROM dbo.PPComplete ORDER BY ParcelID")
+            rows = cursor.fetchall()
+            conn.close()
+
+            # save to shared network folder
+            backup_dir = r"\\assessor_nt\mount\USERS\GIVETO\BPP Inc Dcr Report App\Backup\SQL backup"
+            os.makedirs(backup_dir, exist_ok=True)
+
+            # date-stamped filename — one file per day per launch
+            timestamp   = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            backup_file = os.path.join(backup_dir, f"PPComplete_backup_{timestamp}.txt")
+
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            sep = "-" * 60
+            with open(backup_file, "w", encoding="utf-8") as f:
+                f.write("PPComplete Backup -- " + ts + "\n")
+                f.write("Server: " + self._cfg["tgt_server"] +
+                        "  |  Database: " + self._cfg["tgt_database"] + "\n")
+                f.write("Total records: " + str(len(rows)) + "\n")
+                f.write(sep + "\n")
+                f.write(f"{'PropertyID':<15} {'ParcelID':<20} {'Change':>15}\n")
+                f.write(sep + "\n")
+                for row in rows:
+                    prop_id = str(row[0] or "").strip()
+                    parcel  = str(row[1] or "").strip()
+                    change  = str(row[2] or "").strip()
+                    f.write(f"{prop_id:<15} {parcel:<20} {change:>15}\n")
+
+            # keep only the 30 most recent backups to avoid filling disk
+            all_backups = sorted([
+                os.path.join(backup_dir, fn)
+                for fn in os.listdir(backup_dir)
+                if fn.startswith("PPComplete_backup_") and fn.endswith(".txt")
+            ])
+            for old_file in all_backups[:-30]:
+                try:    os.remove(old_file)
+                except: pass
+
+            self._set_status(f"Backup saved — {len(rows)} records")
+
+        except Exception as e:
+            # backup failure should never block the user — just log silently
+            print(f"Backup failed: {e}")
+
+    # ── status helpers ────────────────────────────────────────────────────────
+    def _update_status(self):
+        total, flagged, dups = self._model.stats()
+        self._lbl_rows.setText(f"Rows: {total}")
+        self._lbl_flagged.setText(f"Flagged: {flagged}")
+        self._lbl_dups.setText(f"Duplicates: {dups}")
+
+    def _set_status(self, msg):
+        self._lbl_status.setText(msg)
+        QApplication.processEvents()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SETTINGS DIALOG
+# ─────────────────────────────────────────────────────────────────────────────
+class SettingsDialog(QDialog):
+    def __init__(self, cfg: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.setFixedWidth(420)
+        self.setStyleSheet("""
+            QDialog  { background:#1e2130; color:#d8dce8; }
+            QLabel   { color:#d8dce8; font-size:12px; }
+            QGroupBox{
+                color:#4f8ef7; font-size:12px; font-weight:bold;
+                border:1px solid #3a3f55; border-radius:6px;
+                margin-top:10px; padding:8px;
+            }
+            QGroupBox::title { subcontrol-origin:margin; left:10px; padding:0 4px; }
+            QLineEdit, QSpinBox, QComboBox {
+                background:#2a2d3e; color:#d8dce8;
+                border:1px solid #4a4f66; border-radius:4px;
+                padding:5px 8px; font-size:12px;
+            }
+            QLineEdit:focus, QSpinBox:focus { border-color:#4f8ef7; }
+            QCheckBox { color:#d8dce8; font-size:12px; }
+            QCheckBox::indicator { width:14px; height:14px; }
+            QPushButton {
+                background:#3a3f55; color:#d8dce8;
+                border:1px solid #4a4f66; border-radius:4px;
+                padding:6px 18px; font-size:12px;
+            }
+            QPushButton:hover { background:#4f8ef7; color:white; }
+            QPushButton#save_btn { background:#1a3a2a; color:#b2f7cc; border-color:#2a5a3a; }
+            QPushButton#save_btn:hover { background:#1a5a2a; color:white; }
+        """)
+
+        from PyQt5.QtWidgets import QGroupBox, QFormLayout, QSpinBox
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 16)
+
+        # ── Source DB ────────────────────────────────────────────────────────
+        src_grp = QGroupBox("Source Database  (read)")
+        src_form = QFormLayout(src_grp)
+        self._src_server = QLineEdit(cfg.get("src_server", "Patriot"))
+        self._src_db     = QLineEdit(cfg.get("src_database", "Assess50"))
+        src_form.addRow("Server:",   self._src_server)
+        src_form.addRow("Database:", self._src_db)
+        layout.addWidget(src_grp)
+
+        # ── Target DB ────────────────────────────────────────────────────────
+        tgt_grp = QGroupBox("Target Database  (write — PPComplete)")
+        tgt_form = QFormLayout(tgt_grp)
+        self._tgt_server = QLineEdit(cfg.get("tgt_server", "Patriot"))
+        self._tgt_db     = QLineEdit(cfg.get("tgt_database", "okc"))
+        tgt_form.addRow("Server:",   self._tgt_server)
+        tgt_form.addRow("Database:", self._tgt_db)
+        layout.addWidget(tgt_grp)
+
+        # ── Display ──────────────────────────────────────────────────────────
+        disp_grp = QGroupBox("Display")
+        disp_form = QFormLayout(disp_grp)
+
+        self._filter_zeros = QCheckBox("Hide zero-diff rows on load")
+        self._filter_zeros.setChecked(cfg.get("filter_zeros", True))
+        disp_form.addRow("", self._filter_zeros)
+
+        self._row_height = QSpinBox()
+        self._row_height.setRange(16, 60)
+        self._row_height.setValue(cfg.get("row_height", 22))
+        self._row_height.setSuffix("  px")
+        disp_form.addRow("Row height:", self._row_height)
+
+        self._font_size = QSpinBox()
+        self._font_size.setRange(7, 18)
+        self._font_size.setValue(cfg.get("font_size", 9))
+        self._font_size.setSuffix("  pt")
+        disp_form.addRow("Font size:", self._font_size)
+
+        layout.addWidget(disp_grp)
+
+        # ── Diff Band Colours ─────────────────────────────────────────────────
+        color_grp = QGroupBox("% Difference Row Colors")
+        color_form = QFormLayout(color_grp)
+        self._color_btns = {}
+        for key, label, default in [
+            ("color_low",  "≤ 25%  (low)",    cfg.get("color_low",  "#d4f7d4")),
+            ("color_mid",  "26–50%  (mid)",   cfg.get("color_mid",  "#fff3b0")),
+            ("color_high", "> 50%  (high)",   cfg.get("color_high", "#f7c6c6")),
+        ]:
+            btn = QPushButton()
+            btn.setFixedSize(80, 26)
+            btn.setStyleSheet(
+                f"QPushButton{{background:{default};border:1px solid #666;"
+                f"border-radius:3px;}}"
+                f"QPushButton:hover{{border-color:#4f8ef7;}}")
+            btn._color = default
+            def _make_picker(b, k):
+                def pick():
+                    chosen = QColorDialog.getColor(
+                        QColor(b._color), self, f"Choose color")
+                    if chosen.isValid():
+                        b._color = chosen.name()
+                        b.setStyleSheet(
+                            f"QPushButton{{background:{b._color};"
+                            f"border:1px solid #666;border-radius:3px;}}"
+                            f"QPushButton:hover{{border-color:#4f8ef7;}}")
+                return pick
+            btn.clicked.connect(_make_picker(btn, key))
+            self._color_btns[key] = btn
+            color_form.addRow(label + ":", btn)
+        layout.addWidget(color_grp)
+
+        # ── Buttons ──────────────────────────────────────────────────────────
+        btn_row = QHBoxLayout()
+        save = QPushButton("💾  Save")
+        save.setObjectName("save_btn")
+        save.clicked.connect(self.accept)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        btn_row.addStretch()
+        btn_row.addWidget(cancel)
+        btn_row.addWidget(save)
+        layout.addLayout(btn_row)
+
+    def get_config(self) -> dict:
+        return {
+            "src_server":   self._src_server.text().strip(),
+            "src_database": self._src_db.text().strip(),
+            "tgt_server":   self._tgt_server.text().strip(),
+            "tgt_database": self._tgt_db.text().strip(),
+            "filter_zeros": self._filter_zeros.isChecked(),
+            "row_height":   self._row_height.value(),
+            "font_size":    self._font_size.value(),
+            "color_low":    self._color_btns["color_low"]._color,
+            "color_mid":    self._color_btns["color_mid"]._color,
+            "color_high":   self._color_btns["color_high"]._color,
+        }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SORT DIALOG
+# ─────────────────────────────────────────────────────────────────────────────
+class SortDialog(QDialog):
+    def __init__(self, columns, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Sort Column")
+        self.setFixedWidth(360)
+        self.setStyleSheet("""
+            QDialog  { background:#1e2130; color:#d8dce8; }
+            QLabel   { color:#d8dce8; font-size:12px; }
+            QComboBox{
+                background:#2a2d3e; color:#d8dce8;
+                border:1px solid #4a4f66; border-radius:4px; padding:5px;
+                font-size:12px;
+            }
+            QComboBox QAbstractItemView{
+                background:#2a2d3e; color:#d8dce8; selection-background-color:#4f8ef7;
+            }
+            QPushButton{
+                background:#3a3f55; color:#d8dce8;
+                border:1px solid #4a4f66; border-radius:4px;
+                padding:6px 16px; font-size:12px;
+            }
+            QPushButton:hover{ background:#4f8ef7; color:white; }
+            QPushButton#clear_btn{
+                background:#5a2a2a; color:#f7b2b2; border-color:#7a3a3a;
+            }
+            QPushButton#clear_btn:hover{ background:#7a2a2a; color:white; }
+        """)
+
+        self._action = None
+        self._col_idx = 0
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+        layout.setContentsMargins(20, 20, 20, 20)
+
+        layout.addWidget(QLabel("Column:"))
+        self._col_cb = QComboBox()
+        self._col_cb.addItems(columns)
+        layout.addWidget(self._col_cb)
+
+        layout.addWidget(QLabel("Sort order:"))
+
+        btn_grid = QHBoxLayout()
+        self._btn_asc  = QPushButton("A → Z  /  Low → High")
+        self._btn_desc = QPushButton("Z → A  /  High → Low")
+        self._btn_asc.clicked.connect(lambda: self._pick("asc"))
+        self._btn_desc.clicked.connect(lambda: self._pick("desc"))
+        btn_grid.addWidget(self._btn_asc)
+        btn_grid.addWidget(self._btn_desc)
+        layout.addLayout(btn_grid)
+
+        self._btn_dupes = QPushButton("⬆  Sort Duplicates to Top")
+        self._btn_dupes.clicked.connect(lambda: self._pick("dupes"))
+        self._btn_dupes.setEnabled(False)
+        self._btn_dupes.setToolTip("Currently disabled")
+        layout.addWidget(self._btn_dupes)
+
+        sep = QFrame(); sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet("color:#3a3f55;")
+        layout.addWidget(sep)
+
+        self._btn_clear = QPushButton("✕  Clear All Sorts")
+        self._btn_clear.setObjectName("clear_btn")
+        self._btn_clear.clicked.connect(lambda: self._pick("clear"))
+        layout.addWidget(self._btn_clear)
+
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        layout.addWidget(cancel)
+
+    def _pick(self, action):
+        self._action  = action
+        self._col_idx = self._col_cb.currentIndex()
+        self.accept()
+
+    def result_action(self):
+        return self._action
+
+    def result_col_index(self):
+        return self._col_idx
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+
+    # dark palette for native widgets (dialogs etc.)
+    palette = QPalette()
+    palette.setColor(QPalette.Window,          QColor("#1e2130"))
+    palette.setColor(QPalette.WindowText,      QColor("#d8dce8"))
+    palette.setColor(QPalette.Base,            QColor("#ffffff"))   # table bg white
+    palette.setColor(QPalette.AlternateBase,   QColor("#f7f8fc"))   # alt row
+    palette.setColor(QPalette.Text,            QColor("#111111"))   # cell text black
+    palette.setColor(QPalette.Button,          QColor("#3a3f55"))
+    palette.setColor(QPalette.ButtonText,      QColor("#d8dce8"))
+    palette.setColor(QPalette.Highlight,       QColor("#4f8ef7"))
+    palette.setColor(QPalette.HighlightedText, QColor("white"))
+    app.setPalette(palette)
+
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec_())
